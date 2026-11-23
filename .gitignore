@@ -62,4 +62,12 @@ fastlane/screenshots/**/*.png
 fastlane/test_output
 
 
-spotify-streaming-history/
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc
+
+# Listening-history pipeline: personal data, API cache (includes Spotify auth token), generated output
+listening-history/spotify-streaming-history/
+listening-history/.spotify-cache/
+listening-history/listens.json
