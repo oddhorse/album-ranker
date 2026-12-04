@@ -46,14 +46,15 @@ final class Ranker {
     private(set) var state: State
     private var history: [State] = []
     private var strengths: [String: Double] = [:]
-    private let albumsByID: [String: Album]
+    /// Every album the user has added (searched or demo). Saved to library.json.
+    private var albumsByID: [String: Album]
     private let sessionSize: Int
 
     private(set) var checkpoints: [Checkpoint] = []
 
     /// Which model turns the pick log into the displayed order. Remembered across launches.
     var model: RankingModel = RankingModel(rawValue: UserDefaults.standard.string(forKey: "rankingModel") ?? "")
-        ?? .bradleyTerry {
+        ?? .davidson {
         didSet {
             UserDefaults.standard.set(model.rawValue, forKey: "rankingModel")
             refit()
@@ -62,11 +63,22 @@ final class Ranker {
 
     private static let saveURL = URL.documentsDirectory.appending(path: "ranking-session.json")
     private static let checkpointsURL = URL.documentsDirectory.appending(path: "checkpoints.json")
+    private static let libraryURL = URL.documentsDirectory.appending(path: "library.json")
 
-    init(albums: [Album], sessionSize: Int) {
-        let byID = Dictionary(albums.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        albumsByID = byID
+    /// New installs start with an empty library. Installs from before the library existed
+    /// (a saved session but no library.json) get the demo albums so their picks survive.
+    init(sessionSize: Int) {
         self.sessionSize = sessionSize
+        var byID: [String: Album] = [:]
+        var migrated = false
+        if let data = try? Data(contentsOf: Self.libraryURL),
+           let saved = try? JSONDecoder().decode([Album].self, from: data) {
+            byID = Self.index(saved)
+        } else if FileManager.default.fileExists(atPath: Self.saveURL.path()) {
+            byID = Self.index(Self.demoAlbums)
+            migrated = true
+        }
+        albumsByID = byID
         if let data = try? Data(contentsOf: Self.checkpointsURL),
            let saved = try? JSONDecoder().decode([Checkpoint].self, from: data) {
             checkpoints = saved
@@ -81,10 +93,18 @@ final class Ranker {
                 save()
             }
         } else {
-            state = Self.newState(albumsByID.values, sessionSize: sessionSize)
+            state = State(pool: [])
             startSearch()
             save()
         }
+        if migrated { saveLibrary() }
+    }
+
+    /// Bundled demo albums, decoded once.
+    private static let demoAlbums = Album.loadBundled()
+
+    private static func index(_ albums: [Album]) -> [String: Album] {
+        Dictionary(albums.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
     // MARK: Reading
@@ -157,7 +177,44 @@ final class Ranker {
         }
     }
 
+    var isEmpty: Bool { state.pool.isEmpty }
+    /// In the ranking or queued to be placed. (The library can hold albums that aren't,
+    /// e.g. after undoing an add.)
+    func contains(_ id: String) -> Bool { state.pool.contains(id) }
+
     // MARK: Actions
+
+    /// Adds a searched album and makes it the next one to place (right away if nothing
+    /// is mid-placement). Returns false if it's already ranked or queued.
+    @discardableResult
+    func add(_ album: Album) -> Bool {
+        guard !contains(album.id) else { return false }
+        history.append(state)
+        albumsByID[album.id] = album
+        saveLibrary()
+        if isDone {
+            state.pool.append(album.id)
+            startSearch()
+        } else {
+            state.pool.insert(album.id, at: state.placed.count + 1)
+        }
+        save()
+        return true
+    }
+
+    /// Demo albums (from the bundled Spotify-history data) not yet in the library.
+    var demoAlbumsNotInLibrary: Int {
+        Self.demoAlbums.filter { albumsByID[$0.id] == nil }.count
+    }
+
+    /// Adds the bundled demo albums to the library and queues a weighted draw of them.
+    func loadDemoLibrary() {
+        for album in Self.demoAlbums where albumsByID[album.id] == nil {
+            albumsByID[album.id] = album
+        }
+        saveLibrary()
+        addAlbums(sessionSize)
+    }
 
     func pick(_ outcome: Outcome) {
         guard let currentID, let i = state.opponentIndex else { return }
@@ -171,11 +228,12 @@ final class Ranker {
             switch outcome {
             case .placingWins: state.hi = i; chooseOpponent()
             case .opponentWins: state.lo = i + 1; chooseOpponent()
-            case .skip: state.skipped.insert(i); chooseOpponent()
-            case .tie:
-                // "Too similar": stop searching, check the albums just above and below this one.
-                state.spotChecks = [i - 1, i + 1].filter { state.window.indices.contains($0) }
-                nextSpotCheck()
+            case .skip, .tie:
+                // Neither narrows the search: set this opponent aside and ask the nearest one
+                // instead (the album just above it first). "Too similar" is still logged as a tie,
+                // so it shows up in close-call flags and in Davidson.
+                state.skipped.insert(i)
+                chooseOpponent()
             }
         }
         save()
@@ -189,6 +247,32 @@ final class Ranker {
             state.spotChecks = nil
             place()
         }
+    }
+
+    /// Throws away every pick involving this album and places it again from scratch, next in line.
+    func rerank(_ id: String) {
+        guard state.placed.contains(id) else { return }
+        history.append(state)
+        state.placed.removeAll { $0 == id }
+        state.pool.removeAll { $0 == id }
+        state.pool.insert(id, at: state.placed.count)   // placed stays a prefix of pool
+        state.log.removeAll { $0.placing == id || $0.opponent == id }
+        refit()
+        startSearch()
+        save()
+    }
+
+    /// Removes the album from the ranking along with every pick involving it, so re-adding it
+    /// later starts fresh. Its metadata stays in the library (Undo needs it). Undo reverses this.
+    func delete(_ id: String) {
+        guard state.placed.contains(id) else { return }
+        history.append(state)
+        state.placed.removeAll { $0 == id }
+        state.pool.removeAll { $0 == id }
+        state.log.removeAll { $0.placing == id || $0.opponent == id }
+        refit()
+        startSearch()
+        save()
     }
 
     /// Test-data only: drop the album being placed from this session (e.g. you don't remember it).
@@ -282,9 +366,12 @@ final class Ranker {
         save()
     }
 
+    /// Erases the library and every pick (checkpoints are kept).
     func startOver() {
         history = []
-        state = Self.newState(albumsByID.values, sessionSize: sessionSize)
+        albumsByID = [:]
+        saveLibrary()
+        state = State(pool: [])
         refit()
         startSearch()
         save()
@@ -298,7 +385,7 @@ final class Ranker {
 
     private var unusedAlbums: [Album] {
         let used = Set(state.pool).union(state.skippedAlbums ?? [])
-        return albumsByID.values.filter { !used.contains($0.id) }
+        return albumsByID.values.filter { $0.isDemo && !used.contains($0.id) }
     }
 
     private var rankedIDs: [String] { Self.rankedIDs(state.placed, strengths: strengths) }
@@ -308,10 +395,6 @@ final class Ranker {
             let sa = strengths[a] ?? 1, sb = strengths[b] ?? 1
             return sa != sb ? sa > sb : a < b
         }
-    }
-
-    private static func newState(_ albums: some Collection<Album>, sessionSize: Int) -> State {
-        State(pool: weightedDraw(Array(albums), count: sessionSize))
     }
 
     /// Years for an album's recency weight to halve.
@@ -378,6 +461,11 @@ final class Ranker {
         state.placed.append(currentID)
         refit()
         startSearch()
+    }
+
+    private func saveLibrary() {
+        guard let data = try? JSONEncoder().encode(Array(albumsByID.values)) else { return }
+        try? data.write(to: Self.libraryURL, options: .atomic)
     }
 
     private func save() {

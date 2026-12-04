@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// How many of the most-listened albums go into a test session.
+/// How many demo albums "Load demo library" queues.
 let sessionSize = 30
 /// How many albums "Add more" queues at a time.
 let addBatch = 10
 
 struct ContentView: View {
-    @State private var ranker = Ranker(albums: Album.loadBundled(), sessionSize: sessionSize)
+    @State private var ranker = Ranker(sessionSize: sessionSize)
+    @State private var showSearch = false
     @State private var showRanking = false
     @State private var confirmStartOver = false
     @State private var namingCheckpoint = false
@@ -19,32 +20,39 @@ struct ContentView: View {
             Group {
                 if let current = ranker.current, let opponent = ranker.opponent {
                     comparison(current: current, opponent: opponent)
+                } else if ranker.isEmpty {
+                    ContentUnavailableView {
+                        Label("No albums yet", systemImage: "square.stack")
+                    } description: {
+                        Text("Add one?")
+                    } actions: {
+                        Button("Add an album") { showSearch = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
-                    RankingList(albums: ranker.ranking, model: $ranker.model)
+                    RankingList(albums: ranker.ranking,
+                                onRerank: { ranker.rerank($0.id) },
+                                onDelete: { ranker.delete($0.id) })
                         .safeAreaInset(edge: .bottom) {
-                            if ranker.albumsLeft > 0 {
-                                Button("Add \(min(addBatch, ranker.albumsLeft)) more albums") { ranker.addAlbums(addBatch) }
-                                    .buttonStyle(.borderedProminent)
-                                    .padding()
-                            }
+                            Button("Add album", systemImage: "plus") { showSearch = true }
+                                .buttonStyle(.borderedProminent)
+                                .padding()
                         }
                 }
             }
-            .navigationTitle(ranker.isDone ? "Your ranking" : "Which is better?")
+            .navigationTitle(ranker.isEmpty ? "" : ranker.isDone ? "Your ranking" : "Which is better?")
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     Button("Undo", systemImage: "arrow.uturn.backward") { ranker.undo() }
                         .disabled(!ranker.canUndo)
                 }
                 ToolbarItem(placement: .primaryAction) {
+                    Button("Add album", systemImage: "plus") { showSearch = true }
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Menu("More", systemImage: "ellipsis.circle") {
                         Button("Ranking so far", systemImage: "list.number") { showRanking = true }
                             .disabled(ranker.isDone)
-                        Button("Compare models", systemImage: "arrow.left.arrow.right") { showCompare = true }
-                        Button("Add \(addBatch) more albums (\(ranker.albumsLeft) left)", systemImage: "plus") {
-                            ranker.addAlbums(addBatch)
-                        }
-                        .disabled(ranker.albumsLeft == 0)
                         Divider()
                         Button("Save checkpoint", systemImage: "bookmark") {
                             checkpointName = ""
@@ -52,11 +60,27 @@ struct ContentView: View {
                         }
                         Button("Checkpoints", systemImage: "bookmark.circle") { showCheckpoints = true }
                         Divider()
+                        Menu("Developer", systemImage: "hammer") {
+                            Picker("Ranking model", systemImage: "function", selection: $ranker.model) {
+                                ForEach(RankingModel.allCases) { Text($0.name).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                            Button("Compare models", systemImage: "arrow.left.arrow.right") { showCompare = true }
+                            Divider()
+                            Button("Load demo library (\(ranker.demoAlbumsNotInLibrary) albums)", systemImage: "tray.and.arrow.down") {
+                                ranker.loadDemoLibrary()
+                            }
+                            .disabled(ranker.demoAlbumsNotInLibrary == 0)
+                            Button("Add \(addBatch) more demo albums (\(ranker.albumsLeft) left)", systemImage: "plus") {
+                                ranker.addAlbums(addBatch)
+                            }
+                            .disabled(ranker.albumsLeft == 0)
+                        }
                         Button("Start over", systemImage: "trash", role: .destructive) { confirmStartOver = true }
                     }
                 }
             }
-            .confirmationDialog("Start over? This erases every pick.", isPresented: $confirmStartOver,
+            .confirmationDialog("Start over? This erases your albums and every pick. Checkpoints are kept.", isPresented: $confirmStartOver,
                                 titleVisibility: .visible) {
                 Button("Start over", role: .destructive) { ranker.startOver() }
             }
@@ -69,12 +93,15 @@ struct ContentView: View {
                 CompareView(ranker: ranker, right: ranker.model == .davidson ? .bradleyTerry : .davidson,
                             left: ranker.model)
             }
+            .sheet(isPresented: $showSearch) {
+                SearchView(ranker: ranker)
+            }
             .sheet(isPresented: $showCheckpoints) {
                 CheckpointsView(ranker: ranker)
             }
             .sheet(isPresented: $showRanking) {
                 NavigationStack {
-                    RankingList(albums: ranker.ranking, model: $ranker.model)
+                    RankingList(albums: ranker.ranking)
                         .navigationTitle("So far")
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -99,13 +126,15 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             VStack(spacing: 4) {
                 Text("Placing album \(ranker.placingNumber) of \(ranker.total)")
-                Text("Pick \(ranker.picksForCurrent + 1) of ~\(ranker.expectedPicks) · \(ranker.totalPicks) picks total")
+                Text("Pick \(ranker.picksForCurrent + 1)")
                     .foregroundStyle(.secondary)
             }
             .font(.footnote)
             .monospacedDigit()
-            Button("Skip this album (don't know it)") { ranker.skipCurrentAlbum() }
-                .font(.footnote)
+            if current.isDemo {
+                Button("Skip this album (don't know it)") { ranker.skipCurrentAlbum() }
+                    .font(.footnote)
+            }
         }
         .padding()
     }
@@ -148,20 +177,33 @@ struct Cover: View {
 
 struct RankingList: View {
     let albums: [RankedAlbum]
-    @Binding var model: RankingModel
+    /// Only the main list offers re-ranking and deleting.
+    var onRerank: ((Album) -> Void)? = nil
+    var onDelete: ((Album) -> Void)? = nil
 
     var body: some View {
         List {
             Section {
                 ForEach(albums) { item in
                     row(item)
+                        .swipeActions {
+                            if let onDelete {
+                                Button("Delete", systemImage: "trash", role: .destructive) { onDelete(item.album) }
+                            }
+                            if let onRerank {
+                                Button("Re-rank", systemImage: "arrow.up.arrow.down") { onRerank(item.album) }
+                                    .tint(.orange)
+                            }
+                        }
+                        .contextMenu {
+                            if let onRerank {
+                                Button("Re-rank", systemImage: "arrow.up.arrow.down") { onRerank(item.album) }
+                            }
+                            if let onDelete {
+                                Button("Delete", systemImage: "trash", role: .destructive) { onDelete(item.album) }
+                            }
+                        }
                 }
-            } header: {
-                Picker("Model", selection: $model) {
-                    ForEach(RankingModel.allCases) { Text($0.name).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .textCase(nil)
             }
         }
     }
@@ -235,7 +277,7 @@ struct CheckpointDetail: View {
     @State private var confirmLoad = false
 
     var body: some View {
-        RankingList(albums: ranker.ranking(of: checkpoint), model: $ranker.model)
+        RankingList(albums: ranker.ranking(of: checkpoint))
             .navigationTitle(checkpoint.name)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
