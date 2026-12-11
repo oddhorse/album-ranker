@@ -14,6 +14,10 @@ struct ContentView: View {
     @State private var checkpointName = ""
     @State private var showCheckpoints = false
     @State private var showCompare = false
+    @AppStorage("showRankingNumbers") private var showStats = false
+    @Environment(\.undoManager) private var undoManager
+
+    private var isComparing: Bool { ranker.current != nil && ranker.opponent != nil }
 
     var body: some View {
         NavigationStack {
@@ -40,14 +44,17 @@ struct ContentView: View {
                         }
                 }
             }
+            .onAppear { ranker.undoManager = undoManager }
+            .onChange(of: undoManager) { ranker.undoManager = undoManager }
             .navigationTitle(ranker.isEmpty ? "" : ranker.isDone ? "Your ranking" : "Which is better?")
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    Button("Undo", systemImage: "arrow.uturn.backward") { ranker.undo() }
-                        .disabled(!ranker.canUndo)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Add album", systemImage: "plus") { showSearch = true }
+                if isComparing {
+                    // Bottom bar with a title, so it reads as "undo my last pick" rather than "back".
+                    ToolbarItem(placement: .bottomBar) {
+                        Button("Undo", systemImage: "arrow.uturn.backward") { ranker.undo() }
+                            .labelStyle(.titleAndIcon)
+                            .disabled(!ranker.canUndo)
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu("More", systemImage: "ellipsis.circle") {
@@ -59,6 +66,8 @@ struct ContentView: View {
                             namingCheckpoint = true
                         }
                         Button("Checkpoints", systemImage: "bookmark.circle") { showCheckpoints = true }
+                        Divider()
+                        Toggle("Show ranking numbers", systemImage: "number", isOn: $showStats)
                         Divider()
                         Menu("Developer", systemImage: "hammer") {
                             Picker("Ranking model", systemImage: "function", selection: $ranker.model) {
@@ -158,6 +167,11 @@ struct AlbumCard: View {
     }
 }
 
+extension Album {
+    /// "Album · Artist", so it's clear what kind of thing a row is.
+    var subtitle: String { "Album · \(artist)" }
+}
+
 struct Cover: View {
     let url: URL?
 
@@ -180,6 +194,7 @@ struct RankingList: View {
     /// Only the main list offers re-ranking and deleting.
     var onRerank: ((Album) -> Void)? = nil
     var onDelete: ((Album) -> Void)? = nil
+    @AppStorage("showRankingNumbers") private var showStats = false
 
     var body: some View {
         List {
@@ -212,7 +227,7 @@ struct RankingList: View {
             HStack(spacing: 12) {
                 VStack(spacing: 2) {
                     Text("\(item.rank)").monospacedDigit().foregroundStyle(.secondary)
-                    if item.closeCallWithAbove {
+                    if showStats && item.closeCallWithAbove {
                         // order vs the album above is the model's guess, not backed by your picks
                         Image(systemName: "arrow.up.arrow.down")
                             .font(.caption2)
@@ -223,11 +238,13 @@ struct RankingList: View {
                 Cover(url: item.album.coverURL).frame(width: 44)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.album.title).lineLimit(1)
-                    Text(item.album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    Text("\(item.wins)W \(item.losses)L · ≈\(item.tooSimilar) · ≠\(item.tooDifferent) · strength \(item.strength, format: .number.precision(.fractionLength(2)))")
-                        .font(.caption2)
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
+                    Text(item.album.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if showStats {
+                        Text("\(item.wins)W \(item.losses)L · ≈\(item.tooSimilar) · ≠\(item.tooDifferent) · strength \(item.strength, format: .number.precision(.fractionLength(2)))")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
     }
@@ -338,7 +355,7 @@ struct CompareView: View {
                             Cover(url: item.album.coverURL).frame(width: 36)
                             VStack(alignment: .leading) {
                                 Text(item.album.title).lineLimit(1)
-                                Text(item.album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(item.album.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
                             VStack(alignment: .trailing) {

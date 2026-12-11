@@ -38,6 +38,7 @@ struct SearchView: View {
     @State private var results: [Album] = []
     @State private var searching = false
     @State private var failed = false
+    @State private var searchActive = false
 
     var body: some View {
         NavigationStack {
@@ -50,7 +51,7 @@ struct SearchView: View {
                         Cover(url: album.coverURL).frame(width: 50)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(album.title).lineLimit(2)
-                            Text(album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(album.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
                         if added {
@@ -75,7 +76,12 @@ struct SearchView: View {
                                            description: Text("Search by album or artist."))
                 }
             }
-            .searchable(text: $query, prompt: "Album or artist")
+            .searchable(text: $query, isPresented: $searchActive, prompt: "Album or artist")
+            .task {
+                // Activate the search field (raising the keyboard) once the sheet has finished presenting.
+                try? await Task.sleep(for: .milliseconds(300))
+                searchActive = true
+            }
             .task(id: query) { await search() }
             .navigationTitle("Add album")
             .toolbar {

@@ -21,6 +21,9 @@ struct Checkpoint: Codable, Identifiable {
     let name: String
     let date: Date
     let state: Ranker.State
+    /// The albums the checkpoint uses, so it still loads after Start over or on a fresh install.
+    /// nil for checkpoints saved before this existed (those used demo albums only).
+    var albums: [Album]? = nil
 }
 
 /// Every pick goes into a log; the displayed order is a Bradley-Terry fit of that log.
@@ -45,6 +48,8 @@ final class Ranker {
 
     private(set) var state: State
     private var history: [State] = []
+    /// The window's undo manager, set by the view.
+    @ObservationIgnored var undoManager: UndoManager?
     private var strengths: [String: Double] = [:]
     /// Every album the user has added (searched or demo). Saved to library.json.
     private var albumsByID: [String: Album]
@@ -189,7 +194,7 @@ final class Ranker {
     @discardableResult
     func add(_ album: Album) -> Bool {
         guard !contains(album.id) else { return false }
-        history.append(state)
+        recordUndo("Add Album")
         albumsByID[album.id] = album
         saveLibrary()
         if isDone {
@@ -218,7 +223,7 @@ final class Ranker {
 
     func pick(_ outcome: Outcome) {
         guard let currentID, let i = state.opponentIndex else { return }
-        history.append(state)
+        recordUndo("Pick")
         state.log.append(Comparison(placing: currentID, opponent: state.window[i], outcome: outcome, date: .now))
         state.picksForCurrent += 1
         if state.spotChecks != nil {
@@ -252,7 +257,7 @@ final class Ranker {
     /// Throws away every pick involving this album and places it again from scratch, next in line.
     func rerank(_ id: String) {
         guard state.placed.contains(id) else { return }
-        history.append(state)
+        recordUndo("Re-rank")
         state.placed.removeAll { $0 == id }
         state.pool.removeAll { $0 == id }
         state.pool.insert(id, at: state.placed.count)   // placed stays a prefix of pool
@@ -266,7 +271,7 @@ final class Ranker {
     /// later starts fresh. Its metadata stays in the library (Undo needs it). Undo reverses this.
     func delete(_ id: String) {
         guard state.placed.contains(id) else { return }
-        history.append(state)
+        recordUndo("Delete")
         state.placed.removeAll { $0 == id }
         state.pool.removeAll { $0 == id }
         state.log.removeAll { $0.placing == id || $0.opponent == id }
@@ -279,7 +284,7 @@ final class Ranker {
     /// Its picks so far stay in the log but never count, since it's never placed.
     func skipCurrentAlbum() {
         guard let currentID else { return }
-        history.append(state)
+        recordUndo("Skip Album")
         state.skippedAlbums = (state.skippedAlbums ?? []) + [currentID]
         state.pool.remove(at: state.placed.count)
         startSearch()
@@ -293,7 +298,7 @@ final class Ranker {
     func addAlbums(_ count: Int) {
         let next = Self.weightedDraw(unusedAlbums, count: count)
         guard !next.isEmpty else { return }
-        history.append(state)
+        recordUndo("Add Albums")
         let wasDone = isDone
         state.pool += next
         if wasDone { startSearch() }
@@ -305,7 +310,8 @@ final class Ranker {
     func saveCheckpoint(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         let label = trimmed.isEmpty ? Date.now.formatted(date: .abbreviated, time: .shortened) : trimmed
-        checkpoints.insert(Checkpoint(name: label, date: .now, state: state), at: 0)
+        let albums = state.pool.compactMap { albumsByID[$0] }
+        checkpoints.insert(Checkpoint(name: label, date: .now, state: state, albums: albums), at: 0)
         saveCheckpoints()
     }
 
@@ -320,21 +326,36 @@ final class Ranker {
         return Self.ranking(of: state, strengths: fitted, albumsByID: albumsByID)
     }
 
+    /// Where a checkpoint's albums come from: its own copies, then the library, then the demo data.
+    private func albumLookup(for checkpoint: Checkpoint) -> [String: Album] {
+        var lookup = Self.index(Self.demoAlbums)
+        lookup.merge(albumsByID) { _, library in library }
+        lookup.merge(Self.index(checkpoint.albums ?? [])) { _, saved in saved }
+        return lookup
+    }
+
     /// The ranking a checkpoint's picks produce.
     func ranking(of checkpoint: Checkpoint) -> [RankedAlbum] {
         let s = checkpoint.state
         let fitted = model.strengths(for: s.placed, comparisons: s.log)
-        return Self.ranking(of: s, strengths: fitted, albumsByID: albumsByID)
+        return Self.ranking(of: s, strengths: fitted, albumsByID: albumLookup(for: checkpoint))
     }
 
-    /// Albums in the checkpoint that are missing from the current albums.json (dropped on load).
+    /// Albums in the checkpoint that can't be found anywhere (dropped on load).
     func missingAlbums(in checkpoint: Checkpoint) -> Int {
-        checkpoint.state.pool.filter { albumsByID[$0] == nil }.count
+        let lookup = albumLookup(for: checkpoint)
+        return checkpoint.state.pool.filter { lookup[$0] == nil }.count
     }
 
-    /// Replaces the current session with the checkpoint's. Undo can reverse it.
+    /// Replaces the current session with the checkpoint's, putting its albums back in the library.
+    /// Undo can reverse it.
     func load(_ checkpoint: Checkpoint) {
-        history.append(state)
+        recordUndo("Load Checkpoint")
+        let lookup = albumLookup(for: checkpoint)
+        for id in checkpoint.state.pool {
+            if let album = lookup[id] { albumsByID[id] = album }
+        }
+        saveLibrary()
         let (cleaned, changed) = Self.dropMissingAlbums(checkpoint.state, albumsByID: albumsByID)
         state = cleaned
         refit()
@@ -359,16 +380,36 @@ final class Ranker {
         try? data.write(to: Self.checkpointsURL, options: .atomic)
     }
 
+    /// Goes through the undo manager when there is one, so its stack (and the shake-to-undo
+    /// alert's "Undo Pick" title) stays in step with `history`.
     func undo() {
+        if let undoManager, undoManager.canUndo {
+            undoManager.undo()
+        } else {
+            revert()
+        }
+    }
+
+    private func revert() {
         guard let previous = history.popLast() else { return }
         state = previous
         refit()
         save()
     }
 
+    /// Saves the current state for undo, and registers it with the system undo manager
+    /// (which is what makes shake-to-undo show "Undo <name>").
+    private func recordUndo(_ name: String) {
+        history.append(state)
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: self) { $0.revert() }
+        undoManager.setActionName(name)
+    }
+
     /// Erases the library and every pick (checkpoints are kept).
     func startOver() {
         history = []
+        undoManager?.removeAllActions(withTarget: self)
         albumsByID = [:]
         saveLibrary()
         state = State(pool: [])
